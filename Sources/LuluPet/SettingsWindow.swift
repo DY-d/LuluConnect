@@ -56,6 +56,8 @@ final class SettingsWindow: NSWindow {
         /// 噜噜中转: 「删除我们在中转上的数据…」 (asks first, then deletes and goes back to the welcome window); nil = the
         /// saved config is not on the relay (no button).
         var deleteHostedData: (() -> Void)? = nil
+        /// V1 Direct: 「测试」 runs through the live channel (docs/direct-v1.md §3/§10); nil = no channel yet.
+        var testDirect: ((AppConfig) async -> String?)? = nil
     }
 
     struct LocalCacheStats: Sendable {
@@ -86,7 +88,7 @@ final class SettingsWindow: NSWindow {
     nonisolated(unsafe) static var demoStoragePage = false
 
     /// `warning` (e.g. why the connection failed) is shown as a soft banner at the top.
-    init(initial: AppConfig?, defaultRole: Role, warning: String? = nil, prefs: Prefs) {
+    init(initial: AppConfig?, defaultRole: Role, warning: String? = nil, prefs: Prefs, deviceID: String = "") {
         super.init(contentRect: NSRect(x: 0, y: 0, width: 420, height: 380),
                    styleMask: [.titled, .closable], backing: .buffered, defer: false)
         appearance = NSAppearance(named: .aqua)   // our panels are drawn light (cream / orange); keep them light in Dark Mode
@@ -95,7 +97,12 @@ final class SettingsWindow: NSWindow {
         prefsModel = model
         isReleasedWhenClosed = false
         setLuluLevel(.normal)   // --offscreen: below the desktop picture, no mouse
-        let draft = PairingDraft(initial: initial, defaultRole: defaultRole)
+        let draft = PairingDraft(initial: initial, defaultRole: defaultRole, deviceID: deviceID)
+        let testDirect = prefs.testDirect
+        draft.testHandler = {
+            guard let testDirect else { return nil }
+            return await testDirect(draft.config)
+        }
         self.draft = draft
         let view = SettingsView(
             draft: draft,
@@ -268,12 +275,14 @@ private struct SettingsView: View {
             }
 
             if let warning {
-                banner("⚠︎", draft.isHosted ? "连接失败：\(warning)\n请检查配对码，两个人要填得一模一样哦"
-                                            : "连接失败：\(warning)\n请检查配对码和数据库地址，两个人要填得一模一样哦",
+                banner("⚠︎", draft.isDirect ? "连接失败：\(warning)\n请检查配对码、对端地址和两个端口，两个人要填得一模一样哦"
+                                            : draft.isHosted ? "连接失败：\(warning)\n请检查配对码，两个人要填得一模一样哦"
+                                                            : "连接失败：\(warning)\n请检查配对码和数据库地址，两个人要填得一模一样哦",
                        tint: Self.accent)
             } else if firstLaunch {
-                banner("👋", draft.isHosted ? "第一次使用：选你是谁，一个人生成配对码、另一个人粘贴，就能连上啦"
-                                            : "第一次使用：选你是谁，填上和TA一样的配对码和数据库地址就能连上啦（还没有数据库？见「自己的 Firebase」下面的图文步骤）",
+                banner("👋", draft.isDirect ? "第一次使用：选你是谁，一个人生成配对码、另一个人粘贴，再填 TA 的 Tailscale 地址就能连上啦"
+                                            : draft.isHosted ? "第一次使用：选你是谁，一个人生成配对码、另一个人粘贴，就能连上啦"
+                                                            : "第一次使用：选你是谁，填上和TA一样的配对码和数据库地址就能连上啦（还没有数据库？见「自己的 Firebase」下面的图文步骤）",
                        tint: Color(red: 0.36, green: 0.62, blue: 0.38))
             }
 

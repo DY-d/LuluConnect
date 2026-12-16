@@ -11,6 +11,8 @@ public enum ServerKind: String, Codable, Sendable, CaseIterable {
     case hosted
     /// The pair's own Firebase Realtime Database (the original setup; wire format unchanged).
     case firebase
+    /// V1 Direct: two Macs over a Tailscale network, no server (docs/direct-v1.md).
+    case direct
 }
 
 /// The hosted pair code: `R1-` + 24 characters of `PairCode.alphabet` (120 bits from the system CSPRNG), shown as
@@ -175,6 +177,8 @@ public struct Sealer: Sendable, CustomStringConvertible, CustomReflectable {
     public static let padBuckets = [128, 256, 512, 1024, 2048, 4096]
     /// AAD prefix of a pair (`/pairs/<id>/`); groups use `GroupKeys.aadPrefix` (docs/group-protocol.md §1).
     public static let pairAADPrefix = "lulupet/e2e/v1"
+    /// AAD prefix of a V1 Direct (P2P) pair, isolated from hosted/group envelopes (docs/direct-v1.md §5).
+    static let directAADPrefix = "lulupet/direct-e2e/v1"
 
     /// The room's routing id (a pair's or a group's), bound into every envelope's AAD.
     public let routingId: String
@@ -191,6 +195,10 @@ public struct Sealer: Sendable, CustomStringConvertible, CustomReflectable {
         self.key = key
         self.aadPrefix = aadPrefix
     }
+
+    /// A V1 Direct (P2P) pair's sealer from a `R1-…`, bare 24-char or formatted Direct code; nil when invalid
+    /// (docs/direct-v1.md §5). The only cross-target entry point: Direct's KDF (DirectKeys) stays internal.
+    public static func direct(pairCode: String) -> Sealer? { DirectKeys(code: pairCode)?.sealer() }
 
     public var description: String { "Sealer(<redacted>)" }
     public var customMirror: Mirror { Mirror(self, children: [], displayStyle: .struct) }

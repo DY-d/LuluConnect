@@ -19,6 +19,17 @@ final class PairingDraft: ObservableObject {
     @Published var server: ServerKind
     /// 噜噜中转: the `R1-` code (kept apart from the Firebase code, so switching back and forth loses neither).
     @Published var hostedCode: String
+    /// V1 Direct: the peer's Tailscale address and the two ports (docs/direct-v1.md §3). Empty = not configured.
+    @Published var directPeerHost: String
+    @Published var directListenPort: String
+    @Published var directPeerPort: String
+    /// V1 Direct: this machine's device id (read-only, docs/direct-v1.md §3). Shown so the two sides can be told apart.
+    @Published var deviceID: String
+    /// V1 Direct: 「测试」 in flight / its result line (docs/direct-v1.md §3/§10).
+    @Published var testing = false
+    @Published var testNote: String?
+    /// V1 Direct: how this window runs the connection test; nil = the window has no channel to test with.
+    var testHandler: (() async -> String?)?
     @Published var copied = false
     /// Settings shows the code masked (`PairCode.masked`) until the person chooses 「改配对码…」 or generates / pastes one.
     @Published var editingCode = false
@@ -30,24 +41,38 @@ final class PairingDraft: ObservableObject {
     private let initial: AppConfig?
     private var lastGenerated: String?
 
-    init(initial: AppConfig?, defaultRole: Role) {
+    init(initial: AppConfig?, defaultRole: Role, deviceID: String = "") {
         self.initial = initial
         mode = initial?.effectiveMode ?? .couple
         character = initial?.myCharacter ?? PetCharacter(defaultRole)
-        let hosted = initial?.isHosted ?? true
-        server = hosted ? .hosted : .firebase
+        // V1 Direct: an existing direct config keeps its server; otherwise an `R1-` code means the relay.
+        let resolved: ServerKind
+        if let saved = initial?.server { resolved = saved }
+        else { resolved = (initial?.isHosted ?? true) ? .hosted : .firebase }
+        server = resolved
+        let hosted = resolved == .hosted
         pairCode = hosted ? "" : initial?.pairCode ?? ""
         hostedCode = hosted ? initial?.pairCode ?? "" : ""
         databaseURL = initial?.databaseURL ?? ""
+        directPeerHost = initial?.directPeerHost ?? ""
+        directListenPort = initial?.directListenPort.map(String.init) ?? String(DirectPeer.defaultPort)
+        directPeerPort = initial?.directPeerPort.map(String.init) ?? String(DirectPeer.defaultPort)
+        self.deviceID = deviceID
         friendSeat = initial?.role ?? defaultRole
     }
 
     var isHosted: Bool { server == .hosted }
+    /// V1 Direct: Tailscale, no server (docs/direct-v1.md §3).
+    var isDirect: Bool { server == .direct }
 
     /// The code as it will be saved: `R1-XXXXXX-…` on the relay (as typed while it is not valid yet), the 24 characters
-    /// on Firebase.
+    /// on Firebase, either spelling on Direct.
     var normalizedCode: String {
-        isHosted ? (HostedCode.normalize(hostedCode) ?? PairCode.normalize(hostedCode)) : PairCode.normalize(pairCode)
+        switch server {
+        case .hosted: return HostedCode.normalize(hostedCode) ?? PairCode.normalize(hostedCode)
+        case .direct: return HostedCode.normalize(pairCode) ?? PairCode.normalize(pairCode)
+        case .firebase: return PairCode.normalize(pairCode)
+        }
     }
 
     /// The seat the config is saved with.
@@ -64,16 +89,35 @@ final class PairingDraft: ObservableObject {
         let storedMode: PairMode? = (initial != nil && mode == .couple && initial?.mode == nil) ? nil : mode
         let storedCharacter: PetCharacter? = (initial != nil && initial?.character == nil && character == PetCharacter(seat)) ? nil : character
         // 噜噜中转: an old Firebase config stays exactly as it was (no `server` key) while Firebase stays chosen.
-        let storedServer: ServerKind? = isHosted ? .hosted : (initial != nil && initial?.server == nil ? nil : .firebase)
+        let storedServer: ServerKind?
+        switch server {
+        case .hosted: storedServer = .hosted
+        case .direct: storedServer = .direct
+        case .firebase: storedServer = (initial != nil && initial?.server == nil) ? nil : .firebase
+        }
+        // V1 Direct: 地址与端口跟着草稿走, 来回切服务器不丢; 草稿为空时保留旧配置的值 (additive-only).
+        let host = DirectPeer.normalizeHost(directPeerHost)
+        let listenPort = Self.parsePort(directListenPort)
+        let peerPort = Self.parsePort(directPeerPort)
         return AppConfig(role: seat, pairCode: normalizedCode,
                          databaseURL: databaseURL.trimmingCharacters(in: .whitespacesAndNewlines),
-                         mode: storedMode, character: storedCharacter, server: storedServer, relayURL: initial?.relayURL)
+                         mode: storedMode, character: storedCharacter, server: storedServer, relayURL: initial?.relayURL,
+                         directPeerHost: host.isEmpty ? initial?.directPeerHost : host,
+                         directListenPort: listenPort ?? initial?.directListenPort,
+                         directPeerPort: peerPort ?? initial?.directPeerPort)
     }
 
-    /// 噜噜中转 vs 自己的 Firebase changed (the codes of both are kept).
+    /// 1…65535 或 nil（空 / 非法; Direct 下会让 `isComplete` 为 false）。
+    private static func parsePort(_ s: String) -> Int? {
+        guard let v = Int(s.trimmingCharacters(in: .whitespacesAndNewlines)), v > 0, v <= 65_535 else { return nil }
+        return v
+    }
+
+    /// 噜噜中转 vs 自己的 Firebase vs 直连 changed (the codes of all are kept).
     func serverChanged() {
         copied = false
         lastGenerated = nil
+        testNote = nil
     }
 
     func generate() {
@@ -87,8 +131,8 @@ final class PairingDraft: ObservableObject {
     func pasteFromClipboard() {
         guard let s = Self.pasteboard.string(forType: .string) else { return }
         let code = s.trimmingCharacters(in: .whitespacesAndNewlines)
-        // 噜噜中转: an `R1-` code picks the relay by itself (DESIGN §5).
-        if HostedCode.looksHosted(code) { server = .hosted }
+        // 噜噜中转: an `R1-` code picks the relay by itself (DESIGN §5). Direct 两种拼写都接受, 不切走.
+        if !isDirect, HostedCode.looksHosted(code) { server = .hosted }
         if isHosted { hostedCode = code } else { pairCode = code }
         lastGenerated = nil
         copied = false
@@ -104,14 +148,27 @@ final class PairingDraft: ObservableObject {
 
     /// The code field was edited by hand: a code someone else made is pasted, so friend mode takes seat B.
     func codeEditedByHand() {
-        // 噜噜中转: an `R1-` code typed into the Firebase field moves to the relay.
-        if !isHosted, HostedCode.looksHosted(pairCode) {
+        // 噜噜中转: an `R1-` code typed into the Firebase field moves to the relay. Direct 两种拼写都接受, 不切走.
+        if !isHosted, !isDirect, HostedCode.looksHosted(pairCode) {
             hostedCode = pairCode
             pairCode = ""
             server = .hosted
         }
         if normalizedCode == lastGenerated { return }
         friendSeat = .lumei
+    }
+
+    /// V1 Direct: 连接测试（docs/direct-v1.md §3/§10）. 由窗口提供 `testHandler`（设置页用现有 channel, 欢迎页用一次性通道）.
+    func runTest() {
+        guard !testing, let handler = testHandler else { return }
+        testing = true
+        testNote = nil
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let note = await handler()
+            self.testing = false
+            self.testNote = note
+        }
     }
 
     static func modeTitle(_ m: PairMode) -> String {
@@ -158,6 +215,7 @@ struct PairingFields: View {
                 Picker("", selection: $draft.server) {
                     Text("噜噜中转（推荐，什么都不用设置）").tag(ServerKind.hosted)
                     Text("高级：自己的 Firebase").tag(ServerKind.firebase)
+                    Text("直连（Tailscale，不用服务器）").tag(ServerKind.direct)
                 }
                 .pickerStyle(.radioGroup)
                 .labelsHidden()
@@ -167,7 +225,7 @@ struct PairingFields: View {
                     hint(Self.hostedPrivacy, ok: false)
                 }
             }
-            if draft.isHosted { hostedCode } else { firebaseFields }
+            if draft.isDirect { directFields } else if draft.isHosted { hostedCode } else { firebaseFields }
         }
     }
 
@@ -179,9 +237,91 @@ struct PairingFields: View {
         }
     }
 
+    /// V1 Direct: 配对码 + 对端地址 + 两个端口 + deviceID + 「测试」; 不显示 databaseURL (docs/direct-v1.md §3).
+    private var directFields: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 6) {
+                title("配对码")
+                if showMasked { maskedCode } else { directCodeEditor }
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                title("对端地址（Tailscale）")
+                TextField("100.x.x.x 或 xxx.ts.net", text: $draft.directPeerHost)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12, design: .monospaced))
+                hint(directHostHint, ok: DirectPeer.isValidHost(draft.directPeerHost))
+            }
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    title("本机监听端口")
+                    TextField("12060", text: $draft.directListenPort)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                        .frame(width: 90)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    title("对端端口")
+                    TextField("12060", text: $draft.directPeerPort)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                        .frame(width: 90)
+                }
+                Spacer(minLength: 0)
+            }
+            HStack(spacing: 8) {
+                Text("本机 deviceID").font(.system(size: 12, design: .rounded))
+                Text(draft.deviceID).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 0)
+                if draft.testing { ProgressView().controlSize(.small).frame(width: 16) }
+                Button("测试") { draft.runTest() }.controlSize(.small).disabled(draft.testing)
+            }
+            if let note = draft.testNote {
+                hint(note, ok: false)
+            }
+            hint("两台 Mac 都装 Tailscale 并登录同一个网络；配对码、对端地址和两个端口两个人要填得一致。直连不经过任何服务器。", ok: false)
+        }
+    }
+
+    private var directHostHint: String {
+        let raw = draft.directPeerHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.isEmpty { return "填 TA 的 Tailscale 地址（IP 或 MagicDNS 名字）" }
+        if DirectPeer.isValidHost(raw) { return "地址没问题 ✓" }
+        return "不要带 https:// 、端口或路径；IPv6 可以加方括号"
+    }
+
+    private var directCodeEditor: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                TextField("R1-…… 或 24 位配对码", text: $draft.pairCode)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12, design: .monospaced))
+                    .onChange(of: draft.pairCode) { _, _ in draft.codeEditedByHand() }
+                Button("生成") { draft.generate() }
+                if draft.mode == .friend { Button("粘贴") { draft.pasteFromClipboard() } }
+                Button(draft.copied ? "已复制" : "复制") { draft.copyCode() }
+                    .disabled(draft.normalizedCode.isEmpty)
+                collapseButton
+            }
+            hint(directCodeHint, ok: codeIsValid)
+        }
+    }
+
+    private var directCodeHint: String {
+        let code = draft.normalizedCode
+        if code.isEmpty { return draft.mode == .friend ? "两个人里，一个点「生成」再把配对码发给对方；另一个点「粘贴」"
+                                                     : "点「生成」，再把配对码发给另一个人" }
+        if codeIsValid { return "配对码没问题 ✓" }
+        return "直连的配对码以 R1- 开头，或 24 位字母数字（不含 0、O、1、I）"
+    }
+
     /// Whether the code of the chosen server is complete (only a complete code is masked; anything else needs editing).
     private var codeIsValid: Bool {
-        draft.isHosted ? HostedCode.isValid(draft.hostedCode) : PairCode.isValid(draft.normalizedCode)
+        switch draft.server {
+        case .hosted: return HostedCode.isValid(draft.hostedCode)
+        case .direct: return HostedCode.isValid(draft.pairCode) || PairCode.isValid(PairCode.normalize(draft.pairCode))
+        case .firebase: return PairCode.isValid(draft.normalizedCode)
+        }
     }
 
     private var showMasked: Bool { masked && !draft.editingCode && codeIsValid }
@@ -307,6 +447,8 @@ final class WelcomeWindow: NSWindow {
     var onFinish: ((AppConfig) -> Void)?
     /// v0.12: the city picked on the extra step (called just before `onFinish`; not called when skipped).
     var onPlaceChosen: ((WeatherPlace) -> Void)?
+    /// V1 Direct: 欢迎页没有常开 channel, 由 AppDelegate 提供一次性探测 (docs/direct-v1.md §10).
+    var testDirect: ((AppConfig) async -> String?)?
 
     /// Hidden `--demo-welcome N`: open on step N (1 mode, 2 character, 3 city, 4 pairing) with the mode `demoMode`.
     nonisolated(unsafe) static var demoStep: Int?
@@ -315,14 +457,14 @@ final class WelcomeWindow: NSWindow {
     private var draft: PairingDraft?
     private var finish: ((AppConfig) -> Void)?
 
-    init(sprites: SpriteCatalog, defaultRole: Role, citySearch: @escaping CitySearch = { _ in [] }) {
+    init(sprites: SpriteCatalog, defaultRole: Role, deviceID: String = "", citySearch: @escaping CitySearch = { _ in [] }) {
         super.init(contentRect: NSRect(x: 0, y: 0, width: 440, height: 420),
                    styleMask: [.titled, .closable], backing: .buffered, defer: false)
         appearance = NSAppearance(named: .aqua)
         title = "欢迎来到噜噜桌宠"
         isReleasedWhenClosed = false
         setLuluLevel(.normal)   // --offscreen: below the desktop picture, no mouse
-        let draft = PairingDraft(initial: nil, defaultRole: defaultRole)
+        let draft = PairingDraft(initial: nil, defaultRole: defaultRole, deviceID: deviceID)
         let portraits = Dictionary(uniqueKeysWithValues: PetCharacter.allCases.map { c in
             (c, Self.portrait(sprites, c))
         })
@@ -333,6 +475,10 @@ final class WelcomeWindow: NSWindow {
             self?.close()
         }
         self.draft = draft
+        draft.testHandler = { [weak self] in
+            guard let self, let testDirect = self.testDirect else { return nil }
+            return await testDirect(draft.config)
+        }
         self.finish = { finish($0, nil, false) }
         let view = WelcomeView(draft: draft, portraits: portraits, citySearch: citySearch, onFinish: finish)
         let host = NSHostingView(rootView: view)
@@ -341,13 +487,15 @@ final class WelcomeWindow: NSWindow {
         center()
     }
 
-    /// Hidden `--demo-welcome-steps` (tests): what a button on the pairing step does — `server:hosted|firebase`,
-    /// `generate`, `copy`, `paste`, `start` (开始, only when the config is complete, like the button).
+    /// Hidden `--demo-welcome-steps` (tests): what a button on the pairing step does —
+    /// `server:hosted|firebase|direct`, `generate`, `copy`, `paste`, `start` (开始, only when the config is
+    /// complete, like the button).
     func demoAction(_ action: String) {
         guard let draft else { return }
         switch action {
         case "server:hosted": draft.server = .hosted
         case "server:firebase": draft.server = .firebase
+        case "server:direct": draft.server = .direct
         case "generate": draft.generate()
         case "copy": draft.copyCode()
         case "paste": draft.pasteFromClipboard()
@@ -357,7 +505,7 @@ final class WelcomeWindow: NSWindow {
             return
         default: NSLog("[lulu] demo: unknown welcome step %@", action); return
         }
-        NSLog("[lulu] demo: welcome %@ → server %@, code %@", action, draft.isHosted ? "hosted" : "firebase",
+        NSLog("[lulu] demo: welcome %@ → server %@, code %@", action, draft.server.rawValue,
               draft.normalizedCode.isEmpty ? "(empty)" : String(draft.normalizedCode.prefix(3)) + "…")
     }
 
@@ -434,6 +582,7 @@ private struct WelcomeView: View {
         case 2: return draft.mode == .solo ? "选一只陪着你的宠物" : "选你桌面上住的角色"
         case 3: return "用来显示天气，宠物也会跟着天气换样子；可以跳过"
         default:
+            if draft.isDirect { return "两台 Mac 用 Tailscale 直连：一个人生成配对码，另一个人粘贴，再填 TA 的地址" }
             if draft.isHosted { return draft.mode == .friend ? "和朋友连上：一个人生成配对码，另一个人粘贴" : "和对象连上：一个人生成配对码，另一个人粘贴" }
             return draft.mode == .friend ? "和朋友连上：一个人生成配对码，另一个人粘贴" : "和对象连上：填上一样的配对码和数据库地址"
         }

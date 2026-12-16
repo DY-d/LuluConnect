@@ -4150,6 +4150,10 @@ do {
     check(!FirebaseClient.isPrunableReceipt(["kind": "poke", "from": "lulu", "ts": 1]), "receipts: a heart is content")
 }
 
+try runDirectCoreTests()   // V1 Direct 纯逻辑 (DirectTests.swift)
+try runDirectSyncTests()   // V1 Direct 传输/连接层 in LuluSync (DirectSyncTests.swift)
+try runDirectLinkTests()   // V1 Direct 协调层选举 / 重连 / probe (DirectLinkTests.swift)
+runDirectPairChannelTests()   // V1 Direct app 侧通道: outbox / ACK / 持久化 (DirectPairChannelTests.swift)
 runWebVectors()   // web/tests/vectors/wire.json (WebVectors.swift)
 runHostedCoreTests()   // 噜噜中转 crypto layer (HostedTests.swift)
 runGroupCoreTests()   // 噜噜客厅: group crypto vs relay/spec/group-vectors.json, room rules (GroupTests.swift)

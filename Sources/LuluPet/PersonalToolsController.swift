@@ -13,7 +13,7 @@ final class PersonalToolsController {
     /// What the controller needs from the app (closures, so it stays free of AppDelegate's private state).
     struct Environment {
         var pet: () -> PetWindow?
-        var channel: () -> PairChannel?
+        var channel: () -> (any PairChannelProtocol)?
         var character: () -> Role?
         /// v0.18: my own pet's bubble. The app picks the window: personal reminders are never held by 勿扰 / 专注.
         var showBubble: (BubbleItem) -> Void

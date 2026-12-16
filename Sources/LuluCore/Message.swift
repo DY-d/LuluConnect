@@ -214,13 +214,17 @@ public struct Message: Codable, Equatable, Sendable, Identifiable {
     }
 
     public func encode(to encoder: Encoder) throws {
-        try encode(to: encoder, local: true)
+        try encode(to: encoder, shape: .local)
     }
 
-    fileprivate func encode(to encoder: Encoder, local: Bool) throws {
+    /// Which ids a wire encoding carries: `local` = history (id + localId), `server` = Firebase (neither),
+    /// `direct` = V1 Direct P2P (id, no localId).
+    fileprivate enum WireShape { case local, server, direct }
+
+    fileprivate func encode(to encoder: Encoder, shape: WireShape) throws {
         var c = encoder.container(keyedBy: Key.self)
         for (k, value) in extra where !Self.knownKeys.contains(k) { try c.encode(value, forKey: Key(k)) }
-        if local { try c.encode(id, forKey: Key("id")) }
+        if shape != .server { try c.encode(id, forKey: Key("id")) }
         try c.encode(from, forKey: Key("from"))
         try c.encode(kind, forKey: Key("kind"))
         try c.encodeIfPresent(text, forKey: Key("text"))
@@ -237,7 +241,7 @@ public struct Message: Codable, Equatable, Sendable, Identifiable {
         try c.encodeIfPresent(replyPreview, forKey: Key("replyPreview"))
         if let character { try c.encode(character, forKey: Key("character")) }
         else if let raw = extra["character"] { try c.encode(raw, forKey: Key("character")) }   // unknown value, kept verbatim
-        if local { try c.encodeIfPresent(localId, forKey: Key("localId")) }
+        if shape == .local { try c.encodeIfPresent(localId, forKey: Key("localId")) }
     }
 
     /// JSON body for Firebase; the key (push id) is assigned by the server, so `id` (and `localId`) are omitted.
@@ -245,6 +249,14 @@ public struct Message: Codable, Equatable, Sendable, Identifiable {
         let enc = JSONEncoder()
         enc.outputFormatting = [.sortedKeys]
         return try! enc.encode(WirePayload(message: self))
+    }
+
+    /// V1 Direct inner message (docs/direct-v1.md §6): the full message JSON **with `id`**, without `localId`
+    /// (which is a local-only concept). The push id is the frame's id, so the receiver can check the two match.
+    public func directPayload() -> Data {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+        return try! enc.encode(DirectPayload(message: self))
     }
 
     /// Decodes one Firebase child (`value` of `/messages/<key>`); nil if it lacks from/kind/ts.
@@ -274,7 +286,12 @@ public struct Message: Codable, Equatable, Sendable, Identifiable {
 
 private struct WirePayload: Encodable {
     let message: Message
-    func encode(to encoder: Encoder) throws { try message.encode(to: encoder, local: false) }
+    func encode(to encoder: Encoder) throws { try message.encode(to: encoder, shape: .server) }
+}
+
+private struct DirectPayload: Encodable {
+    let message: Message
+    func encode(to encoder: Encoder) throws { try message.encode(to: encoder, shape: .direct) }
 }
 
 /// Any JSON value, used to carry fields from newer app versions through unchanged.

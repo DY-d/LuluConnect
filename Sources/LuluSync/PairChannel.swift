@@ -3,7 +3,7 @@ import LuluCore
 
 /// App-facing connection to the partner. All callbacks are delivered on the main actor.
 @MainActor
-public final class PairChannel {
+public final class PairChannel: PairChannelProtocol {
     public enum ConnectionState: Equatable, Sendable {
         case connecting
         case connected

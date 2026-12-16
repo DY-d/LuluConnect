@@ -53,7 +53,12 @@ final class GroupSettingsModel: ObservableObject {
         if let c = ctl.config {
             name = ctl.groupName
             code = c.code
-            serverLine = c.server == .hosted ? "噜噜中转（端到端加密）" : "自己的 Firebase：\(c.databaseURL ?? "")"
+            // 群不支持直连 (GroupConfig.isComplete 拒绝 `.direct`, docs/direct-v1.md §3): 页面不显示它.
+            switch c.server {
+            case .hosted: serverLine = "噜噜中转（端到端加密）"
+            case .firebase: serverLine = "自己的 Firebase：\(c.databaseURL ?? "")"
+            case .direct: serverLine = ""
+            }
             if !busy {
                 nick = c.profile.nick
                 character = c.profile.character

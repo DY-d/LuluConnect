@@ -13,9 +13,16 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var server: ServerKind?
     /// Hosted relay: a relay of one's own running in hosted mode (nil = the built-in `HostedRelay.defaultURL`).
     public var relayURL: String?
+    /// V1 Direct: the peer's Tailscale address (nil = not configured). Additive; absent for every older config.
+    public var directPeerHost: String?
+    /// V1 Direct: this machine's listener port (nil = `DirectPeer.defaultPort`).
+    public var directListenPort: Int?
+    /// V1 Direct: the peer's port (nil = `DirectPeer.defaultPort`).
+    public var directPeerPort: Int?
 
     public init(role: Role, pairCode: String, databaseURL: String, mode: PairMode? = nil, character: PetCharacter? = nil,
-                server: ServerKind? = nil, relayURL: String? = nil) {
+                server: ServerKind? = nil, relayURL: String? = nil,
+                directPeerHost: String? = nil, directListenPort: Int? = nil, directPeerPort: Int? = nil) {
         self.role = role
         self.pairCode = pairCode
         self.databaseURL = databaseURL
@@ -23,6 +30,9 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.character = character
         self.server = server
         self.relayURL = relayURL
+        self.directPeerHost = directPeerHost
+        self.directListenPort = directListenPort
+        self.directPeerPort = directPeerPort
     }
 
     /// Hosted relay: the server this config talks to.
@@ -38,7 +48,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
     // Tolerant decoding: a `mode` / `character` this version doesn't know (written by a newer one) reads as
     // nil instead of making the whole config unreadable. nil values are not written.
     // Hosted relay: `databaseURL` may be absent / empty in a hosted config; `server` / `relayURL` are optional new keys.
-    private enum CodingKeys: String, CodingKey { case role, pairCode, databaseURL, mode, character, server, relayURL }
+    private enum CodingKeys: String, CodingKey { case role, pairCode, databaseURL, mode, character, server, relayURL, directPeerHost, directListenPort, directPeerPort }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -49,6 +59,9 @@ public struct AppConfig: Codable, Equatable, Sendable {
         character = (try? c.decodeIfPresent(PetCharacter.self, forKey: .character)) ?? nil
         server = (try? c.decodeIfPresent(ServerKind.self, forKey: .server)) ?? nil
         relayURL = (try? c.decodeIfPresent(String.self, forKey: .relayURL)) ?? nil
+        directPeerHost = (try? c.decodeIfPresent(String.self, forKey: .directPeerHost)) ?? nil
+        directListenPort = (try? c.decodeIfPresent(Int.self, forKey: .directListenPort)) ?? nil
+        directPeerPort = (try? c.decodeIfPresent(Int.self, forKey: .directPeerPort)) ?? nil
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -60,6 +73,9 @@ public struct AppConfig: Codable, Equatable, Sendable {
         try c.encodeIfPresent(character, forKey: .character)
         try c.encodeIfPresent(server, forKey: .server)
         try c.encodeIfPresent(relayURL, forKey: .relayURL)
+        try c.encodeIfPresent(directPeerHost, forKey: .directPeerHost)
+        try c.encodeIfPresent(directListenPort, forKey: .directListenPort)
+        try c.encodeIfPresent(directPeerPort, forKey: .directPeerPort)
     }
 
     public var normalizedDatabaseURL: String {
@@ -71,6 +87,14 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var isComplete: Bool {
         if effectiveMode == .solo { return true }   // v0.11: solo needs no code / URL (they are kept for switching back)
         if isHosted { return HostedCode.isValid(pairCode) }   // hosted relay: the code is all (the relay URL is built in)
+        if effectiveServer == .direct {
+            // V1 Direct: 复用配对码（`R1-…` 或 24 位）; 不要求 databaseURL, 但要对端地址与两个端口.
+            guard HostedCode.isValid(pairCode) || PairCode.isValid(pairCode) else { return false }
+            guard let host = directPeerHost, DirectPeer.isValidHost(host) else { return false }
+            guard let lp = directListenPort, lp > 0, lp <= 65_535,
+                  let pp = directPeerPort, pp > 0, pp <= 65_535 else { return false }
+            return true
+        }
         guard PairCode.isValid(pairCode) else { return false }
         let url = normalizedDatabaseURL
         if url.hasPrefix("https://") { return true }
@@ -102,6 +126,13 @@ public struct ConfigStore: @unchecked Sendable {
     public var lastReadTs: Int64 {
         get { (defaults.object(forKey: "lastReadTs") as? NSNumber)?.int64Value ?? 0 }
         nonmutating set { defaults.set(NSNumber(value: newValue), forKey: "lastReadTs") }
+    }
+
+    /// V1 Direct: monotonic per install, bumped once per app launch (docs/direct-v1.md §9). Shared by the election
+    /// `epoch` and presence `(epoch, seq)`; a failed write must stop Direct from starting.
+    public var directEpoch: Int64 {
+        get { (defaults.object(forKey: "directEpoch") as? NSNumber)?.int64Value ?? 0 }
+        nonmutating set { defaults.set(NSNumber(value: newValue), forKey: "directEpoch") }
     }
 
     /// v0.11: one random id per machine / profile, generated on first read (`deviceId`, UUID string). Published

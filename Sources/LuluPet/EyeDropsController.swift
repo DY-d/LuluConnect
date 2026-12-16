@@ -76,7 +76,7 @@ final class EyeDropsController: NSObject {
     /// The sync target (nil = solo / placeholder) and what it is for, so a new pair / seat is noticed.
     private var sync: ToolsSync?
     private var syncKey: String?
-    private enum SyncState { case solo, unknown, ok, failed }
+    private enum SyncState { case solo, localOnly, unknown, ok, failed }
     private var syncState: SyncState = .unknown
 
     // Deadlines (Unix seconds).
@@ -405,6 +405,14 @@ final class EyeDropsController: NSObject {
         }
         let key = "\(cfg.effectiveServer.rawValue)|\(cfg.normalizedDatabaseURL)|\(cfg.pairCode)|\(cfg.role.rawValue)"
         guard key != syncKey else { return }
+        // V1 Direct: 眼动设置不跨设备同步（docs/direct-v1.md §3）.
+        if cfg.effectiveServer == .direct {
+            if syncKey != nil { NSLog("[lulu] eyedrops: local only (direct)") }
+            sync = nil
+            syncKey = key
+            syncState = .localOnly
+            return
+        }
         let rebuilding = syncKey != nil
         syncKey = key
         sync = ToolsSync(client: FirebaseClient.forConfig(cfg, defaults: store.defaults), seat: cfg.role)   // hosted: sealed leaves
@@ -538,6 +546,7 @@ final class EyeDropsController: NSObject {
         let line: String
         switch syncState {
         case .solo: line = "只在这台 Mac（单人模式）"
+        case .localOnly: line = "只在这台 Mac（直连模式）"
         case .ok: line = pending.isEmpty ? "已和网页版同步 ✓" : "同步中…"
         case .failed: line = "同步失败，稍后重试"
         case .unknown: line = "正在和网页版同步…"

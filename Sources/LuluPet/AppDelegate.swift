@@ -138,6 +138,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var demoSettingsEditCode: TimeInterval?
         var demoDeleteDialog: (after: TimeInterval, answer: String)?
         var demoUpdateNow: TimeInterval?    // --demo-update-now S: 「一键更新」 at S s (check, confirm, install, restart)
+        var demoTestDirect: TimeInterval?   // --demo-test-direct S: Direct「测试」at S s (probe; offscreen tests)
 
         init(_ args: [String]) {
             var it = args.dropFirst().makeIterator()
@@ -291,6 +292,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let after = it.next().flatMap(TimeInterval.init) ?? 3
                     demoDeleteHosted = (after, it.next() == "wipe")
                 case "--demo-update-now": demoUpdateNow = it.next().flatMap(TimeInterval.init) ?? 1.5
+                case "--demo-test-direct": demoTestDirect = it.next().flatMap(TimeInterval.init) ?? 3
                 case "--demo-whatsnew-help": demoWhatsNewHelp = true; demoWhatsNew = .todos
                 case "--demo-welcome": demoWelcome = it.next().flatMap(Int.init) ?? 1
                 case "--demo-welcome-steps":
@@ -377,7 +379,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hostedUpgradeNoticeShown: String?
 
     private var config: AppConfig?
-    private var channel: PairChannel?
+    /// 唯一的 pair 通道生命周期入口; 可能是 `PairChannel`（Firebase / 噜噜中转）或 `DirectPairChannel`（V1 Direct）.
+    private var channel: (any PairChannelProtocol)?
+    /// Hosted 专有能力的入口（云统计 / 回执清理 / 调优间隔）; Direct 模式下为 nil.
+    private var hosted: PairChannel? { channel as? PairChannel }
     /// groups P1: 噜噜客厅 (its own channel, window and record; never touches the pair).
     private lazy var groups: GroupController = GroupController(env: .init(
         store: store, profile: options.profile, sprites: sprites, stickers: stickers,
@@ -717,6 +722,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let t = options.demoUpdateNow {
             DispatchQueue.main.asyncAfter(deadline: .now() + t) { [weak self] in self?.updater.updateTapped() }
         }
+        if let t = options.demoTestDirect {
+            DispatchQueue.main.asyncAfter(deadline: .now() + t) { [weak self] in
+                guard let self, let cfg = self.config else { return }
+                Task { @MainActor in
+                    let note = await self.testDirect(cfg)
+                    NSLog("[lulu] demo: 测试 → %@", note ?? "(非 Direct 配置)")
+                }
+            }
+        }
 
         if options.demoBubble || options.demoSticker { runDemoBubbles(text: options.demoBubble) }
         if options.demoSleep { pet?.setSleeping(true) }
@@ -933,12 +947,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        let ch = PairChannel(config: cfg, store: store, history: history)
-        if ch.isHosted { NSLog("[lulu] server: 噜噜中转 (%@), %@", HostedRelay.url(config: cfg, defaults: store.defaults), Redact.config(cfg)) }
+        let ch: any PairChannelProtocol
+        if cfg.effectiveServer == .direct {
+            // V1 Direct: epoch 每次应用启动持久化递增一次（docs/direct-v1.md §9）.
+            let epoch = store.directEpoch + 1
+            store.directEpoch = epoch
+            ch = DirectPairChannel(config: cfg, store: store, history: history,
+                                   appVersion: AppVersionSource.current, epoch: epoch)
+            NSLog("[lulu] server: 直连 (Tailscale), %@", Redact.config(cfg))
+        } else {
+            let pc = PairChannel(config: cfg, store: store, history: history)
+            if pc.isHosted { NSLog("[lulu] server: 噜噜中转 (%@), %@", HostedRelay.url(config: cfg, defaults: store.defaults), Redact.config(cfg)) }
+            ch = pc
+        }
         // --- v0.11: heartbeats carry who I am (character / mode / device); a second machine on my seat is noticed
         ch.setIdentity(character: cfg.myCharacter, mode: cfg.effectiveMode, device: store.deviceId)
         // v0.19: heartbeats also keep `devices/<seat>/<deviceId>` = {kind, activeAt, at} fresh (HID idle, honours --fake-idle)
-        ch.idleSeconds = { PersonalToolsController.idleSeconds() }
+        if let pc = ch as? PairChannel { pc.idleSeconds = { PersonalToolsController.idleSeconds() } }
         // prelaunch-A: every callback below ignores a channel that has been replaced / stopped (`self.channel === ch`).
         ch.onSeatClash = { [weak self, weak ch] clash in
             guard let self, let ch, self.channel === ch else { return }
@@ -961,12 +986,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.partnerIdentityChanged()
         }
         // --- end v0.11
-        if let s = options.seatCheckInterval { ch.seatCheckInterval = s }
-        if options.presenceFast {
-            ch.heartbeatInterval = 2
-            ch.presencePollInterval = 2
-            ch.presenceThresholdMs = 6_000
+        if let pc = ch as? PairChannel {
+            if let s = options.seatCheckInterval { pc.seatCheckInterval = s }
+            if options.presenceFast {
+                pc.heartbeatInterval = 2
+                pc.presencePollInterval = 2
+                pc.presenceThresholdMs = 6_000
+            }
         }
+        if options.presenceFast, let dp = ch as? DirectPairChannel { dp.presenceThresholdMs = 6_000 }
         ch.onMessage = { [weak self, weak ch] m, live in
             guard let self, let ch, self.channel === ch else { return }   // prelaunch-A
             self.receive(m, live: live, fromChannel: true)
@@ -1384,7 +1412,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func deleteHostedData(confirmed: Bool? = nil) {
-        guard let cfg = config, cfg.isHosted, let ch = channel else { return }
+        guard let cfg = config, cfg.isHosted, let ch = hosted else { return }
         let wipe: Bool
         if let confirmed {
             wipe = confirmed
@@ -1404,7 +1432,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 a.messageText = "没删成"
                 a.informativeText = "连不上噜噜中转，中转上的数据还在。请稍后再试。"
                 if confirmed == nil { a.runModal() }
-                if let self, self.channel === ch { ch.start() }
+                if let self, self.hosted === ch { ch.start() }
                 return
             }
             guard let self else { return }
@@ -1474,10 +1502,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     beside: pet.spriteScreenRect)
     }
 
+    /// V1 Direct: 连接测试（docs/direct-v1.md §3/§10）. 常开通道用它的 probe; 欢迎页用一次性通道 probe. probe 只验证
+    /// 「地址可达 + 配对码正确」, 结果三分类; 不影响常开连接.
+    private func testDirect(_ cfg: AppConfig) async -> String? {
+        guard cfg.effectiveServer == .direct else { return nil }
+        let host = DirectPeer.normalizeHost(cfg.directPeerHost ?? "")
+        guard !host.isEmpty else { return "先填对端地址" }
+        let live = channel as? DirectPairChannel
+        let ch = live ?? DirectPairChannel(config: cfg, store: store, history: nil,
+                                           appVersion: AppVersionSource.current, epoch: store.directEpoch)
+        if live == nil { ch.start() }
+        let result = await ch.probeResult(host: host, port: UInt16(cfg.directPeerPort ?? DirectPeer.defaultPort))
+        if live == nil { ch.stop() }
+        switch result {
+        case .ok:
+            if let info = ch.partnerPresence { return Self.directTestNote(info) }
+            return "已测试：连接正常 ✓"
+        case .unreachable: return "已测试：连不上（地址不可达或超时）"
+        case .authenticationFailed: return "已测试：配对码不匹配"
+        case .invalidAddress: return "已测试：地址无效"
+        }
+    }
+
+    private static func directTestNote(_ info: PresenceInfo?) -> String {
+        guard let info else { return "已测试：还没有 TA 的在线记录" }
+        let online = Presence.isOnline(lastSeen: info.lastSeen, now: nowMs())
+        return online ? "已测试：TA 最近在线 ✓" : "已测试：TA 最近不在线（确认 TA 已打开）"
+    }
+
     private func openWelcome() {
         if let welcome, welcome.isVisible { welcome.show(); return }
         warmUpCitySearch()
-        let w = WelcomeWindow(sprites: sprites, defaultRole: options.role ?? .lulu, citySearch: citySearch)
+        let w = WelcomeWindow(sprites: sprites, defaultRole: options.role ?? .lulu, deviceID: store.deviceId, citySearch: citySearch)
+        w.testDirect = { [weak self] cfg in await self?.testDirect(cfg) }   // V1 Direct: 「测试」
         w.onPlaceChosen = { [weak self] place in self?.setMyPlace(place) }   // v0.12: before apply, which reads the store
         w.onFinish = { [weak self] cfg in
             guard let self else { return }
@@ -2883,8 +2940,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             storage: makeStorageAccess(),
             group: groups.settings,
             deleteHostedData: (config ?? store.load())?.isHosted == true && config?.effectiveMode != .solo
-                ? { [weak self] in self?.deleteHostedData() } : nil)
-        let w = SettingsWindow(initial: config ?? store.load(), defaultRole: options.role ?? .lulu, warning: warning, prefs: prefs)
+                ? { [weak self] in self?.deleteHostedData() } : nil,
+            testDirect: { [weak self] cfg in await self?.testDirect(cfg) })   // V1 Direct: 「测试」
+        let w = SettingsWindow(initial: config ?? store.load(), defaultRole: options.role ?? .lulu, warning: warning, prefs: prefs,
+                               deviceID: store.deviceId)
         w.onSave = { [weak self] cfg in
             guard let self else { return }
             self.store.save(cfg)
@@ -3126,11 +3185,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return self.history.prune(olderThan: cutoff)
             },
             fetchCloudStats: { [weak self] in
-                guard let ch = self?.channel else { throw FirebaseError.badURL }
+                guard let ch = self?.hosted else { throw FirebaseError.badURL }
                 return try await ch.fetchCloudStorageStats()
             },
             pruneCloudReceipts: { [weak self] days in
-                guard let ch = self?.channel else { throw FirebaseError.badURL }
+                guard let ch = self?.hosted else { throw FirebaseError.badURL }
                 let r = try await ch.pruneCloudReceipts(olderThanDays: days)
                 NSLog("[lulu] storage: cloud receipts removed: %ld%@", r.deleted, r.cursorMissing ? " (a read cursor is missing)" : "")
                 return r
@@ -3343,9 +3402,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Battery-aware timings (`PowerProfile`); `--presence-fast` keeps its test timings.
     private func applyPower() {
         let p = PowerProfile.current(onBattery: power.onBattery)
-        if let channel, !options.presenceFast {
-            channel.heartbeatInterval = p.heartbeat
-            channel.presencePollInterval = p.presencePoll
+        if let hosted, !options.presenceFast {
+            hosted.heartbeatInterval = p.heartbeat
+            hosted.presencePollInterval = p.presencePoll
         }
         pet?.hoverInterval = p.hoverInterval
         fullscreenWatcher.pollInterval = p.fullscreenPoll

@@ -583,6 +583,8 @@ public struct GroupConfig: Codable, Equatable, Sendable {
 
     public var isComplete: Bool {
         guard GroupCode.isValid(code), GroupSlot.isValid(slot), GroupSlot.isClaimKey(k) else { return false }
+        // V1 Direct 不支持群（docs/direct-v1.md §3）: 群只走 噜噜中转 / 自己的 Firebase.
+        if server == .direct { return false }
         if server == .firebase { return databaseURL.map { $0.hasPrefix("https://") || $0.hasPrefix("http://") } ?? false }
         return true
     }
